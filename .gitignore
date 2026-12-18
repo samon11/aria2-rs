@@ -1,1 +1,9 @@
 /target
+
+# Build artifacts
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.exp
