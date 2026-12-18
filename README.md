@@ -2,6 +2,19 @@
 
 A high-performance download manager written in Rust, migrating from the original aria2 C++ implementation.
 
+## Project Purpose
+
+**This project was created to test the limits of Qwen 4 35B and local coding models.**
+
+The entire aria2 C++ to Rust migration was a challenge to see if it was possible to migrate a large-scale, production-ready project to Rust using a single local AI model running on consumer hardware. Specifically:
+
+- **Challenge:** Migrate 134 C++ source files and 187 test files (989 tests) to Rust
+- **Constraint:** Use only a local Qwen 4 35B model on an NVIDIA DGX Spark
+- **Goal:** Achieve 100% test parity while maintaining behavioral compatibility
+- **Result:** Complete migration in a single day with all tests passing
+
+This project demonstrates that local AI models can successfully handle complex code migration tasks, providing a viable alternative to cloud-based AI services for large-scale software engineering challenges.
+
 ## Overview
 
 aria2-rs is a complete rewrite of aria2 (the high-speed download utility) in Rust, maintaining full feature parity while leveraging Rust's safety and performance benefits. The project has successfully migrated all 989 C++ tests and implemented a native download engine.
