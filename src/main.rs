@@ -10,6 +10,11 @@ use std::rc::Rc;
 use std::cell::RefCell;
 
 fn main() {
+    // Install the rustls crypto provider (required for HTTPS support)
+    rustls::crypto::ring::default_provider()
+        .install_default()
+        .expect("Failed to install crypto provider");
+
     let args: Vec<String> = env::args().collect();
     let oparser = create_option_parser();
     let mut option = Options::new();
@@ -85,6 +90,11 @@ fn download(uri: &str, option: &Options) -> Result<u64, String> {
 
     // Run the engine
     engine.run().map_err(|e| e.to_string())?;
+
+    // Check for errors from commands
+    if let Some(err) = engine.last_error() {
+        return Err(err.to_string());
+    }
 
     // Check if download completed
     if engine.command_count() == 0 {

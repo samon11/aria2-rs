@@ -9,9 +9,41 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::option::Options;
+
+/// Connection type: HTTP (plain TCP) or HTTPS (TLS-wrapped)
+enum Connection {
+    Http(TcpStream),
+    Https(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
+}
+
+impl Read for Connection {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Connection::Http(stream) => stream.read(buf),
+            Connection::Https(tls_stream) => tls_stream.read(buf),
+        }
+    }
+}
+
+impl Write for Connection {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Connection::Http(stream) => stream.write(buf),
+            Connection::Https(tls_stream) => tls_stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Connection::Http(stream) => stream.flush(),
+            Connection::Https(tls_stream) => tls_stream.flush(),
+        }
+    }
+}
 
 /// Command unique identifier (C++ `cuid_t`).
 pub type Cuid = i64;
@@ -127,6 +159,8 @@ pub struct EngineLoop {
     max_iterations: usize,
     /// Current iteration count
     iteration_count: usize,
+    /// Last error encountered (for error reporting)
+    last_error: Option<String>,
 }
 
 impl EngineLoop {
@@ -139,6 +173,7 @@ impl EngineLoop {
             running: false,
             max_iterations: 1000000, // Prevent infinite loops
             iteration_count: 0,
+            last_error: None,
         }
     }
 
@@ -198,8 +233,9 @@ impl EngineLoop {
                     // Keep the command in the queue
                     i += 1;
                 }
-                CommandResult::Error(_err) => {
-                    // Remove the command on error
+                CommandResult::Error(err) => {
+                    // Store the error and remove the command
+                    self.last_error = Some(err);
                     self.commands.remove(i);
                 }
                 CommandResult::Done => {
@@ -219,6 +255,11 @@ impl EngineLoop {
     /// Returns the number of pending commands.
     pub fn command_count(&self) -> usize {
         self.commands.len()
+    }
+
+    /// Returns the last error encountered, if any.
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 }
 
@@ -260,23 +301,33 @@ impl NativeHttpDownloadCommand {
         }
     }
 
-    /// Downloads a file using native TCP implementation.
+    /// Downloads a file using native TCP/TLS implementation.
     fn download_native(&mut self) -> CommandResult {
         if self.completed {
             return CommandResult::Done;
         }
 
-        // Parse the URI to extract host and path
-        let (host, port, path) = match self.parse_uri(&self.uri) {
+        // Parse the URI to extract host, port, path, and scheme
+        let (host, port, path, is_https) = match self.parse_uri(&self.uri) {
             Some(parts) => parts,
             None => return CommandResult::Error("Invalid URI".to_string()),
         };
 
-        // Establish connection
+        // Establish TCP connection
         let addr = format!("{}:{}", host, port);
-        let stream = match TcpStream::connect(&addr) {
+        let tcp_stream = match TcpStream::connect(&addr) {
             Ok(stream) => stream,
             Err(e) => return CommandResult::Error(format!("Connection failed: {}", e)),
+        };
+
+        // Wrap in TLS if HTTPS
+        let mut connection = if is_https {
+            match Self::setup_tls(tcp_stream, &host) {
+                Ok(tls_stream) => Connection::Https(tls_stream),
+                Err(e) => return CommandResult::Error(format!("TLS setup failed: {}", e)),
+            }
+        } else {
+            Connection::Http(tcp_stream)
         };
 
         // Build HTTP request
@@ -286,8 +337,7 @@ impl NativeHttpDownloadCommand {
         );
 
         // Send request
-        let mut stream = stream;
-        if let Err(e) = stream.write_all(request.as_bytes()) {
+        if let Err(e) = connection.write_all(request.as_bytes()) {
             return CommandResult::Error(format!("Failed to send request: {}", e));
         }
 
@@ -298,7 +348,7 @@ impl NativeHttpDownloadCommand {
 
         // Read until we find the end of headers (\r\n\r\n)
         loop {
-            match stream.read(&mut byte) {
+            match connection.read(&mut byte) {
                 Ok(0) => break, // EOF
                 Ok(_) => {
                     response_buf.push(byte[0]);
@@ -349,14 +399,24 @@ impl NativeHttpDownloadCommand {
         // Write remaining data to file
         let mut buffer = [0u8; 8192];
         loop {
-            match stream.read(&mut buffer) {
+            match connection.read(&mut buffer) {
                 Ok(0) => break, // EOF
                 Ok(n) => {
                     if let Err(e) = file.write_all(&buffer[..n]) {
                         return CommandResult::Error(format!("Failed to write file: {}", e));
                     }
                 }
-                Err(e) => return CommandResult::Error(format!("Failed to read data: {}", e)),
+                Err(e) => {
+                    // Handle TLS close_notify gracefully - this is expected when server closes connection
+                    let err_msg = e.to_string();
+                    if err_msg.contains("peer closed connection without sending TLS close_notify") 
+                        || err_msg.contains("unexpected_eof")
+                        || err_msg.contains("Connection reset") {
+                        // This is a normal end-of-data condition, not an error
+                        break;
+                    }
+                    return CommandResult::Error(format!("Failed to read data: {}", e));
+                }
             }
         }
 
@@ -364,14 +424,40 @@ impl NativeHttpDownloadCommand {
         CommandResult::Done
     }
 
-    /// Parses a URI into host, port, and path components.
-    fn parse_uri(&self, uri: &str) -> Option<(String, u16, String)> {
-        // Simple URI parser for http:// URIs
-        if !uri.starts_with("http://") {
-            return None;
-        }
+    /// Sets up TLS for HTTPS connection.
+    fn setup_tls(stream: TcpStream, hostname: &str) -> std::io::Result<rustls::StreamOwned<rustls::ClientConnection, TcpStream>> {
+        // Build TLS configuration with webpki roots
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-        let without_scheme = &uri[7..];
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+
+        // Create TLS client connection
+        let server_name = rustls::pki_types::ServerName::try_from(hostname.to_string())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+
+        let client = rustls::ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+
+        // Wrap the TCP stream in TLS
+        let tls_stream = rustls::StreamOwned::new(client, stream);
+
+        Ok(tls_stream)
+    }
+
+    /// Parses a URI into host, port, path, and scheme components.
+    fn parse_uri(&self, uri: &str) -> Option<(String, u16, String, bool)> {
+        // Determine scheme and strip it
+        let (scheme, without_scheme) = if uri.starts_with("https://") {
+            ("https", &uri[8..])
+        } else if uri.starts_with("http://") {
+            ("http", &uri[7..])
+        } else {
+            return None;
+        };
+
         let parts: Vec<&str> = without_scheme.splitn(2, '/').collect();
         
         if parts.is_empty() {
@@ -385,16 +471,17 @@ impl NativeHttpDownloadCommand {
             "/".to_string()
         };
 
+        let default_port = if scheme == "https" { 443 } else { 80 };
         let (host, port) = if host_port.contains(':') {
             let mut hp = host_port.splitn(2, ':');
             let host = hp.next()?.to_string();
             let port = hp.next()?.parse().ok()?;
             (host, port)
         } else {
-            (host_port.to_string(), 80)
+            (host_port.to_string(), default_port)
         };
 
-        Some((host, port, path))
+        Some((host, port, path, scheme == "https"))
     }
 }
 
