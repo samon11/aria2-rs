@@ -1,0 +1,18 @@
+http://error	http://error3	http://error2	
+ gid=bfadfa4bad6a395c
+http://force-save	
+ gid=8d4f9fd93cba2012
+ force-save=true
+http://localhost/file	http://mirror/file	
+ gid=8e577d3ddc062e84
+ dir=/tmp
+C:\Users\mjsam\OneDrive\Documents\Default Project\aria2-rs/../aria2-src/test/test.torrent
+ gid=bb277114ddbb820c
+ dir=/tmp
+C:\Users\mjsam\OneDrive\Documents\Default Project\aria2-rs/../aria2-src/test/serialize_session.meta4
+ gid=c803964170b6f195
+ dir=/tmp
+magnet:?xt=urn:btih:248D0A1CD08284299DE78D5C1ED359BB46717D8C
+ gid=a9674263a13b9125
+ dir=/tmp
+ pause=true
